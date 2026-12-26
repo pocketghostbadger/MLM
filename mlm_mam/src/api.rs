@@ -150,7 +150,6 @@ pub struct MaM<'a> {
 impl<'a> MaM<'a> {
     pub async fn new(mam_id: &str, db: Arc<Database<'a>>, version: &str) -> Result<MaM<'a>> {
         let jar: CookieStoreRwLock = Default::default();
-        let url = "https://www.myanonamouse.net/json".parse::<Url>().unwrap();
 
         let stored_mam_id = db
             .r_transaction()
@@ -164,12 +163,7 @@ impl<'a> MaM<'a> {
             info!("Using mam_id from config");
         }
         let has_stored_mam_id = stored_mam_id.is_some();
-        let cookie = Cookie::build(("mam_id", stored_mam_id.unwrap_or(mam_id.to_owned())))
-            .expires(OffsetDateTime::now_local()? + Duration::from_mins(10))
-            .build();
-        jar.write()
-            .unwrap()
-            .store_response_cookies([cookie].into_iter(), &url);
+        set_only_mam_id(&jar, stored_mam_id.as_deref().unwrap_or(mam_id));
 
         let jar = Arc::new(jar);
         let client = reqwest::Client::builder()
@@ -188,13 +182,7 @@ impl<'a> MaM<'a> {
         if let Err(err) = mam.user_info().await {
             if falls_back_to_config(has_stored_mam_id, &err) {
                 warn!("Stored mam_id failed with {err}, falling back to config value");
-                let cookie = Cookie::build(("mam_id", mam_id.to_owned()))
-                    .expires(OffsetDateTime::now_local()? + Duration::from_mins(10))
-                    .build();
-                mam.jar
-                    .write()
-                    .unwrap()
-                    .store_response_cookies([cookie].into_iter(), &url);
+                set_only_mam_id(&mam.jar, mam_id);
 
                 // Retry with user_info()
                 mam.user_info().await?;
@@ -261,15 +249,13 @@ impl<'a> MaM<'a> {
         {
             return Ok(user_info.clone());
         }
-        let resp: UserResponse = self
+        let resp = self
             .send(
                 self.client
                     .get("https://www.myanonamouse.net/jsonLoad.php?snatch_summary=true"),
             )
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        let resp: UserResponse = check_status(resp, "account check").await?.json().await?;
         self.store_cookies().await;
         cache.replace((SystemTime::now(), resp.clone()));
         Ok(resp)
@@ -292,11 +278,9 @@ impl<'a> MaM<'a> {
     pub async fn get_torrent_file(&self, dl_hash: &str, tid: u64, wedge: bool) -> Result<Bytes> {
         let resp = self
             .send(self.client.get(torrent_file_url(dl_hash, tid, wedge)))
-            .await?
-            .error_for_status()?
-            .bytes()
             .await?;
-        Ok(resp)
+        let resp = check_status(resp, "torrent download").await?;
+        Ok(resp.bytes().await?)
     }
 
     pub async fn get_torrent_info(&self, hash: &str) -> Result<Option<MaMTorrent>> {
@@ -350,10 +334,8 @@ impl<'a> MaM<'a> {
                     .post("https://www.myanonamouse.net/tor/js/loadSearchJSONbasic.php")
                     .json(query),
             )
-            .await?
-            .error_for_status()?
-            .text()
             .await?;
+        let resp = check_status(resp, "search").await?.text().await?;
         if let Ok(resp) = serde_json::from_str::<SearchError>(&resp) {
             if resp.error == "Nothing returned, out of 0" {
                 return Ok(SearchResult::default());
@@ -395,6 +377,59 @@ impl<'a> MaM<'a> {
         if ok {
             trace!("stored new mam_id");
         }
+    }
+}
+
+/// Makes `mam_id` the only cookie in the jar. A `mam_id` that MaM set is kept apart from this
+/// one if it's for the whole domain, so without clearing the jar both would be sent. This one
+/// expires after 10 minutes, which leaves only the one MaM set
+fn set_only_mam_id(jar: &CookieStoreRwLock, mam_id: &str) {
+    let url = "https://www.myanonamouse.net/json".parse::<Url>().unwrap();
+    let cookie = Cookie::build(("mam_id", mam_id.to_owned()))
+        .expires(OffsetDateTime::now_utc() + Duration::from_mins(10))
+        .build();
+    let mut jar = jar.write().unwrap();
+    jar.clear();
+    jar.store_response_cookies([cookie].into_iter(), &url);
+}
+
+/// Returns an error for an error status. The body of a 403 can say why MaM refused the request,
+/// so that's logged. `request` names the request, as the URL of a download has a secret in it
+async fn check_status(resp: reqwest::Response, request: &str) -> Result<reqwest::Response> {
+    let Err(err) = resp.error_for_status_ref() else {
+        return Ok(resp);
+    };
+    if resp.status() == reqwest::StatusCode::FORBIDDEN {
+        let reason = match resp.text().await {
+            Ok(body) => forbidden_reason(&body),
+            Err(_) => "the reason couldn't be read".to_string(),
+        };
+        warn!("MaM refused the {request} with an HTTP 403 (forbidden): {reason}");
+    }
+    Err(err.into())
+}
+
+/// The reason in the body of a 403, on one line. That's only the `msg` or `error` if the body is
+/// JSON, as the other fields can have the user's IP address in them. Otherwise it's the body, cut
+/// off in case it's a whole page
+fn forbidden_reason(body: &str) -> String {
+    const MAX_CHARS: usize = 300;
+
+    let json = serde_json::from_str::<serde_json::Value>(body).ok();
+    let reason = match &json {
+        Some(json) => ["msg", "error"]
+            .iter()
+            .find_map(|key| json.get(key)?.as_str())
+            .unwrap_or_default(),
+        None => body,
+    };
+    let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return "no reason given".to_string();
+    }
+    match line.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
     }
 }
 
@@ -598,6 +633,60 @@ mod tests {
         assert!(paused(
             mam.search(&SearchQuery::default()).await.map(|_| ())
         ));
+    }
+
+    #[test]
+    fn test_set_only_mam_id_replaces_cookie_set_by_mam() {
+        let jar = CookieStoreRwLock::default();
+        let url = "https://www.myanonamouse.net/jsonLoad.php"
+            .parse::<Url>()
+            .unwrap();
+        let sent = || {
+            jar.read()
+                .unwrap()
+                .get_request_values(&url)
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+        };
+
+        set_only_mam_id(&jar, "stored");
+        assert_eq!(sent(), ["mam_id=stored"]);
+
+        // A cookie MaM sets for the whole domain doesn't replace it
+        let from_mam = Cookie::parse("mam_id=from_mam; Domain=.myanonamouse.net; Path=/").unwrap();
+        jar.write()
+            .unwrap()
+            .store_response_cookies([from_mam].into_iter(), &url);
+        assert_eq!(sent().len(), 2);
+
+        set_only_mam_id(&jar, "config");
+        assert_eq!(sent(), ["mam_id=config"]);
+    }
+
+    #[test]
+    fn test_forbidden_reason() {
+        assert_eq!(forbidden_reason(" \n"), "no reason given");
+        assert_eq!(
+            forbidden_reason("Invalid session\r\n  - IP mismatch\n"),
+            "Invalid session - IP mismatch"
+        );
+        // Only the message of a JSON body, not the IP address next to it
+        assert_eq!(
+            forbidden_reason(
+                r#"{"Success":false,"msg":"Invalid session - Other","ip":"192.0.2.1"}"#
+            ),
+            "Invalid session - Other"
+        );
+        assert_eq!(
+            forbidden_reason(r#"{"error":"Not allowed","ip":"192.0.2.1"}"#),
+            "Not allowed"
+        );
+        assert_eq!(forbidden_reason(r#"{"ip":"192.0.2.1"}"#), "no reason given");
+        assert_eq!(forbidden_reason(&"é".repeat(300)), "é".repeat(300));
+        assert_eq!(
+            forbidden_reason(&"é".repeat(301)),
+            format!("{}…", "é".repeat(300))
+        );
     }
 
     #[test]
